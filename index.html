@@ -52,6 +52,8 @@
   }
   li.done span { text-decoration: line-through; color: #9ca3af; }
   .delete { padding: 4px 10px; background: #fee2e2; color: #b91c1c; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .error { margin: 12px 0 0; font-size: 14px; color: #b91c1c; text-align: center; }
   .status { margin: 0; font-size: 14px; color: #6b7280; text-align: center; }
 </style>
 </head>
@@ -59,33 +61,76 @@
 <main>
   <h1>🛒 쇼핑 리스트</h1>
   <form id="form">
-    <input type="text" id="input" placeholder="살 물건을 입력하세요" aria-label="살 물건" autocomplete="off">
-    <button type="submit" class="add">추가</button>
+    <input type="text" id="input" placeholder="살 물건을 입력하세요" aria-label="살 물건" autocomplete="off" maxlength="500">
+    <button type="submit" class="add" disabled>추가</button>
   </form>
+  <p class="error" id="error" role="alert"></p>
   <ul id="list"></ul>
-  <p class="status" id="status"></p>
+  <p class="status" id="status">불러오는 중...</p>
 </main>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-  const STORAGE_KEY = "shopping-list";
+  // publishable 키는 브라우저에 공개해도 되는 키이며, 접근 범위는 RLS 정책이 정합니다.
+  const SUPABASE_URL = "https://gdxjcxxaqaiqejpydfgt.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_jJ-57rrUB0z_OAnHFIqgJA_XPvWH8q_";
+  const TABLE = "shopping_items";
+  const OLD_STORAGE_KEY = "shopping-list";
+
   const form = document.getElementById("form");
   const input = document.getElementById("input");
+  const addButton = form.querySelector(".add");
   const list = document.getElementById("list");
   const status = document.getElementById("status");
+  const error = document.getElementById("error");
 
-  let items = load();
+  let db;
+  let items = [];
 
-  function load() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-      return Array.isArray(saved) ? saved : [];
-    } catch {
-      return [];
-    }
+  // Supabase 요청 결과에서 에러는 던지고 데이터만 돌려줍니다.
+  async function run(query) {
+    const { data, error } = await query;
+    if (error) throw error;
+    return data;
   }
 
-  function save() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+  function showError(message, cause) {
+    console.error(cause);
+    error.textContent = message;
+  }
+
+  // 예전에 로컬 스토리지에 저장한 목록을 한 번만 DB로 옮깁니다.
+  async function migrateLocalItems() {
+    let saved;
+    try {
+      saved = JSON.parse(localStorage.getItem(OLD_STORAGE_KEY));
+    } catch {
+      return;
+    }
+    if (!Array.isArray(saved)) return;
+
+    const rows = saved
+      .filter((item) => typeof item?.text === "string" && item.text.trim())
+      .map((item) => ({ text: item.text.trim().slice(0, 500), done: Boolean(item.done) }));
+    if (rows.length) await run(db.from(TABLE).insert(rows));
+    localStorage.removeItem(OLD_STORAGE_KEY);
+  }
+
+  async function init() {
+    try {
+      db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+      try {
+        await migrateLocalItems();
+      } catch (cause) {
+        showError("이전 목록을 옮기지 못했습니다. 새로고침하면 다시 시도합니다.", cause);
+      }
+      items = await run(db.from(TABLE).select("id, text, done").order("id"));
+      addButton.disabled = false;
+      render();
+    } catch (cause) {
+      status.textContent = "";
+      showError("목록을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.", cause);
+    }
   }
 
   function render() {
@@ -96,10 +141,19 @@
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
       checkbox.checked = item.done;
-      checkbox.addEventListener("change", () => {
-        item.done = checkbox.checked;
+      checkbox.addEventListener("change", async () => {
+        const done = checkbox.checked;
+        checkbox.disabled = true;
+        error.textContent = "";
+        try {
+          await run(db.from(TABLE).update({ done }).eq("id", item.id));
+          item.done = done;
+        } catch (cause) {
+          showError("변경 내용을 저장하지 못했습니다.", cause);
+        }
+        checkbox.disabled = false;
+        checkbox.checked = item.done;
         li.classList.toggle("done", item.done);
-        save();
         updateStatus();
       });
 
@@ -114,10 +168,19 @@
       del.className = "delete";
       del.textContent = "삭제";
       del.setAttribute("aria-label", item.text + " 삭제");
-      del.addEventListener("click", () => {
-        items = items.filter((other) => other !== item);
-        save();
-        render();
+      del.addEventListener("click", async () => {
+        del.disabled = true;
+        error.textContent = "";
+        try {
+          await run(db.from(TABLE).delete().eq("id", item.id));
+          items = items.filter((other) => other !== item);
+          // 다른 항목의 진행 중인 상태를 유지하도록 해당 줄만 지웁니다.
+          li.remove();
+          updateStatus();
+        } catch (cause) {
+          del.disabled = false;
+          showError("삭제하지 못했습니다.", cause);
+        }
       });
 
       li.append(label, del);
@@ -133,18 +196,25 @@
       : "목록이 비어 있습니다.";
   }
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const text = input.value.trim();
-    if (!text) return;
-    items.push({ text, done: false });
-    save();
-    render();
-    input.value = "";
+    if (!text || addButton.disabled) return;
+    addButton.disabled = true;
+    error.textContent = "";
+    try {
+      const item = await run(db.from(TABLE).insert({ text }).select("id, text, done").single());
+      items.push(item);
+      render();
+      input.value = "";
+    } catch (cause) {
+      showError("추가하지 못했습니다. 다시 시도해 주세요.", cause);
+    }
+    addButton.disabled = false;
     input.focus();
   });
 
-  render();
+  init();
 </script>
 </body>
 </html>
